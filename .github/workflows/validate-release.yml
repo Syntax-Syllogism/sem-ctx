@@ -1,4 +1,4 @@
-# Validates the history-free public snapshot created by bin/publish.sh.
+# Validates the history-free public snapshot created by the `publish` CLI.
 # Versions and tags are internal; this workflow does not publish to a registry.
 name: Validate release
 
@@ -25,7 +25,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.13'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7

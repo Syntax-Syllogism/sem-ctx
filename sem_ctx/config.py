@@ -3,20 +3,25 @@ import json
 import sys
 from pathlib import Path
 
-# Try importing dotenv, fallback to manual parsing if not installed yet
-try:
-    from dotenv import load_dotenv
-    HAS_DOTENV = True
-except ImportError:
-    HAS_DOTENV = False
+from dotenv import dotenv_values
+
+from sem_ctx.atomic import atomic_write_bytes
+
 
 class ContextDirectoryNotResolvedError(Exception):
     """Raised when the active target directory cannot be determined."""
     pass
 
+
+class ConfigError(Exception):
+    """Raised when an existing configuration file cannot be safely updated."""
+    pass
+
+
 def get_global_config_path() -> Path:
     """Returns the path to the global sem-ctx configuration file."""
     return Path.home() / ".config" / "sem-ctx" / "config.json"
+
 
 def set_default_target_dir(path: str) -> Path:
     """Sets the default target directory in the global configuration file."""
@@ -27,40 +32,41 @@ def set_default_target_dir(path: str) -> Path:
         raise NotADirectoryError(f"The path '{path}' is not a directory.")
 
     config_path = get_global_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
 
     config_data = {}
     if config_path.exists():
         try:
             with open(config_path, "r", encoding="utf-8") as f:
                 config_data = json.load(f)
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            # Never replace a file we cannot read: it may hold other settings.
+            raise ConfigError(
+                f"Refusing to overwrite unreadable global config '{config_path}': {e}. "
+                "Fix or remove the file and try again."
+            ) from e
+        if not isinstance(config_data, dict):
+            raise ConfigError(
+                f"Refusing to overwrite global config '{config_path}' because it is not a JSON object."
+            )
 
     config_data["default_dir"] = str(resolved_path)
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config_data, f, indent=2, ensure_ascii=False)
+    payload = json.dumps(config_data, indent=2, ensure_ascii=False).encode("utf-8")
+    # Write through a symlinked config to its target. os.replace on the link
+    # itself would swap the link for a regular file and leave the target stale.
+    atomic_write_bytes(config_path.resolve(), payload)
 
     return resolved_path
 
-def _read_env_file_manually(env_path: Path) -> str:
-    """Reads SEM_CTX_DIR from a .env file manually if dotenv is missing."""
-    if not env_path.exists():
-        return ""
-    try:
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("#") or "=" not in line:
-                    continue
-                key, val = line.split("=", 1)
-                if key.strip() == "SEM_CTX_DIR":
-                    # Remove quotes if present
-                    return val.strip().strip("'\"")
-    except Exception:
-        pass
-    return ""
+
+def _validated_dir(value: str, source: str) -> Path:
+    resolved = Path(value).resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"{source} path '{value}' does not exist.")
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"{source} path '{value}' is not a directory.")
+    return resolved
+
 
 def resolve_target_dir(cli_dir: str = None) -> Path:
     """
@@ -73,26 +79,12 @@ def resolve_target_dir(cli_dir: str = None) -> Path:
     """
     # 1. CLI Argument
     if cli_dir:
-        resolved = Path(cli_dir).resolve()
-        if not resolved.exists():
-            raise FileNotFoundError(f"CLI specified target directory '{cli_dir}' does not exist.")
-        if not resolved.is_dir():
-            raise NotADirectoryError(f"CLI specified path '{cli_dir}' is not a directory.")
-        return resolved
-
-    # Load dotenv if available to populate os.environ
-    if HAS_DOTENV:
-        load_dotenv()
+        return _validated_dir(cli_dir, "CLI specified target directory")
 
     # 2. Environment Variable
     env_dir = os.environ.get("SEM_CTX_DIR")
     if env_dir:
-        resolved = Path(env_dir).resolve()
-        if not resolved.exists():
-            raise FileNotFoundError(f"Environment variable SEM_CTX_DIR path '{env_dir}' does not exist.")
-        if not resolved.is_dir():
-            raise NotADirectoryError(f"Environment variable SEM_CTX_DIR path '{env_dir}' is not a directory.")
-        return resolved
+        return _validated_dir(env_dir, "Environment variable SEM_CTX_DIR")
 
     # 3. Local Workspace JSON Config
     local_json = Path.cwd() / ".sem-ctx.json"
@@ -101,28 +93,19 @@ def resolve_target_dir(cli_dir: str = None) -> Path:
             with open(local_json, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 val = data.get("SEM_CTX_DIR")
-                if val:
-                    resolved = Path(val).resolve()
-                    if not resolved.exists():
-                        raise FileNotFoundError(f"Local config '.sem-ctx.json' specified path '{val}' does not exist.")
-                    if not resolved.is_dir():
-                        raise NotADirectoryError(f"Local config '.sem-ctx.json' specified path '{val}' is not a directory.")
-                    return resolved
         except Exception as e:
-            if isinstance(e, (FileNotFoundError, NotADirectoryError)):
-                raise e
             print(f"Warning: Ignoring malformed local config '{local_json}': {e}", file=sys.stderr)
+        else:
+            if val:
+                return _validated_dir(val, "Local config '.sem-ctx.json' specified")
 
-    # 4. Local Workspace .env Config (Manual check in case HAS_DOTENV is False or not loaded)
+    # 4. Local Workspace .env Config. The explicit path stops python-dotenv from
+    # searching parent directories, and dotenv_values does not touch os.environ.
     local_env = Path.cwd() / ".env"
-    manual_env_val = _read_env_file_manually(local_env)
-    if manual_env_val:
-        resolved = Path(manual_env_val).resolve()
-        if not resolved.exists():
-            raise FileNotFoundError(f"Local '.env' specified path '{manual_env_val}' does not exist.")
-        if not resolved.is_dir():
-            raise NotADirectoryError(f"Local '.env' specified path '{manual_env_val}' is not a directory.")
-        return resolved
+    if local_env.exists():
+        val = dotenv_values(local_env).get("SEM_CTX_DIR")
+        if val:
+            return _validated_dir(val, "Local '.env' specified")
 
     # 5. Global Config
     global_config = get_global_config_path()
@@ -131,19 +114,12 @@ def resolve_target_dir(cli_dir: str = None) -> Path:
             with open(global_config, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 val = data.get("default_dir")
-                if val:
-                    resolved = Path(val).resolve()
-                    if not resolved.exists():
-                        raise FileNotFoundError(f"Global config 'default_dir' path '{val}' does not exist.")
-                    if not resolved.is_dir():
-                        raise NotADirectoryError(f"Global config 'default_dir' path '{val}' is not a directory.")
-                    return resolved
         except Exception as e:
-            if isinstance(e, (FileNotFoundError, NotADirectoryError)):
-                raise e
             print(f"Warning: Ignoring malformed global config '{global_config}': {e}", file=sys.stderr)
+        else:
+            if val:
+                return _validated_dir(val, "Global config 'default_dir'")
 
-    # If we got here, we failed to resolve
     raise ContextDirectoryNotResolvedError(
         "Could not resolve the target directory.\n"
         "Please provide it using one of the following methods:\n"

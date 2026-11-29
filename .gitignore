@@ -1,3 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local sem-ctx config
+.sem-ctx.json
+
 node_modules/
 dist/
 dist-server/
@@ -41,5 +57,5 @@ docs/smoke-reports/
 
 # === private-only: release tooling ===
 .gitignore.public
-bin/publish.sh
+release.config.mjs
 bin/changelog-prompt.txt

@@ -12,8 +12,21 @@ on:
 
 jobs:
   ci:
-    name: CI Checks
-    runs-on: ubuntu-latest
+    name: CI Checks (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Supported floor (requires-python >= 3.11) and newest tested version on Linux.
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.13'
+          # Windows uses its own cache directory (see sem_ctx/cache.py).
+          - os: windows-latest
+            python-version: '3.13'
 
     steps:
       - name: Checkout repository
@@ -22,7 +35,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -34,6 +47,13 @@ jobs:
 
       - name: Test
         run: uv run python -m unittest discover -s tests
+
+      # Downloads the embedding model (about 130 MB), so it runs once, on one job, and only this test.
+      - name: Check chunk sizes against the model window
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        env:
+          SEM_CTX_REAL_MODEL_TESTS: '1'
+        run: uv run python -m unittest discover -s tests -k test_chunks_fit_model_window_with_real_tokenizer
 
       - name: Check CLI
         run: uv run sem-ctx --help

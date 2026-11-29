@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sem-ctx"
-version = "0.1.3"
+version = "0.1.4"
 description = "A lightweight local markdown semantic search utility and template lookup"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-    "fastembed>=0.2.0",
+    "fastembed>=0.9.1",
     "numpy",
     "python-dotenv",
 ]
@@ -21,3 +21,6 @@ sem-ctx = "sem_ctx.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["sem_ctx*"]
+
+[tool.setuptools.package-data]
+sem_ctx = ["protocol.md"]

@@ -26,8 +26,8 @@ If applicable, add screenshots to help explain your problem.
 **Environment (please complete the following information):**
 
 - OS: [e.g. macOS, Windows, Linux]
-- Node version: [e.g. 20.x]
-- Browser (if applicable): [e.g. chrome, safari]
+- Python version: [e.g. 3.12.4] (`python --version`)
+- sem-ctx version: [e.g. 0.1.3] (`sem-ctx --version`)
 
 **Additional context**
 Add any other context about the problem here.
