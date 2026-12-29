@@ -6,6 +6,8 @@ import stat
 import unittest
 import tempfile
 from contextlib import redirect_stdout, redirect_stderr
+import subprocess
+from importlib import resources
 from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
@@ -34,8 +36,30 @@ from sem_ctx.core import (
     CHUNK_MAX_CHARS,
     CHUNK_MAX_TOKENS,
 )
-from sem_ctx.creation import build_template_context, infer_target_dir, list_sibling_markdown_files, _rerank_score
-from sem_ctx.protocol import BEGIN_MARKER, END_MARKER, install_protocol, load_protocol_text
+from sem_ctx.creation import (
+    build_template_context,
+    infer_target_dir,
+    list_sibling_markdown_files,
+    _rerank_score,
+    _tokens,
+)
+from sem_ctx.agents import (
+    SKILL_NAME,
+    SKILLS_PACKAGE,
+    AgentSetupError,
+    build_skills_command,
+    install_agents,
+    resolve_npx_command,
+    run_skills_installer,
+)
+from sem_ctx.protocol import (
+    BEGIN_MARKER,
+    END_MARKER,
+    commit_protocol_update,
+    install_protocol,
+    load_protocol_text,
+    prepare_protocol_update,
+)
 import sem_ctx.core as core_module
 import sem_ctx.embeddings as emb_module
 import sem_ctx
@@ -156,6 +180,31 @@ class TestSemCtx(unittest.TestCase):
         self.assertTrue(clear_cache(self.test_dir))
         cleared = load_cache(self.test_dir)
         self.assertEqual(cleared["files"], {})
+
+    def test_cache_written_as_compact_json_and_indented_still_loads(self):
+        cache_data = load_cache(self.test_dir)
+        cache_data["files"]["café.md"] = {
+            "mtime": 123.0,
+            "size": 10,
+            "hash": "h1",
+            "chunks": [{"start": 0, "end": 10, "embedding": [0.1, 0.2]}],
+        }
+        save_cache(self.test_dir, cache_data)
+
+        cache_file = get_cache_file_path(self.test_dir)
+        raw = cache_file.read_text(encoding="utf-8")
+        self.assertNotIn("\n", raw)
+        self.assertNotIn(", ", raw)
+        self.assertNotIn(": ", raw)
+        self.assertIn("café.md", raw)
+
+        reloaded = load_cache(self.test_dir)
+        self.assertEqual(reloaded, cache_data)
+
+        # Legacy indent-2 cache files must still load without rebuild.
+        cache_file.write_text(json.dumps(cache_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("\n", cache_file.read_text(encoding="utf-8"))
+        self.assertEqual(load_cache(self.test_dir), cache_data)
 
     def test_resolve_target_dir_hierarchy(self):
         # 1. CLI arg priority
@@ -358,6 +407,108 @@ class TestSemCtx(unittest.TestCase):
         self.assertEqual(target_dir, self.test_dir.resolve())
         self.assertIn("template folder", reason)
 
+    def test_infer_target_dir_root_level_in_templates_root_stays_in_root(self):
+        templates_root = self.test_dir / "templates"
+        templates_root.mkdir()
+        (templates_root / "decision-note.md").write_text("# Decision Note\n", encoding="utf-8")
+
+        target_dir, reason = infer_target_dir(templates_root, "decision-note.md")
+
+        self.assertEqual(target_dir, templates_root.resolve())
+        self.assertEqual(reason, "using the template file's folder")
+
+    def test_infer_target_dir_symlinked_template_does_not_escape_root(self):
+        outside = self.test_dir / "outside" / "templates"
+        outside.mkdir(parents=True)
+        real_template = outside / "decision-note.md"
+        real_template.write_text("# Decision Note\n", encoding="utf-8")
+        root = self.test_dir / "vault"
+        root.mkdir()
+        link = root / "link-note.md"
+        try:
+            link.symlink_to(real_template)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported on this platform")
+
+        target_dir, _ = infer_target_dir(root, "link-note.md")
+
+        self.assertEqual(target_dir, root.resolve())
+
+    def test_build_template_context_symlinked_ancestor_does_not_escape_root(self):
+        outside = self.test_dir / "outside"
+        outside_templates = outside / "templates"
+        outside_templates.mkdir(parents=True)
+        (outside_templates / "decision-note.md").write_text("# Decision Note\n", encoding="utf-8")
+        (outside / "decision-note.md").write_text("# Decision Note\n", encoding="utf-8")
+        root = self.test_dir / "vault"
+        root.mkdir()
+        link = root / "linked"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported on this platform")
+
+        hits = [{"rel_path": "linked/templates/decision-note.md", "score": 0.9, "start": 0, "end": 15}]
+        context = build_template_context(root, "decision note", hits, limit=3)
+
+        self.assertEqual(Path(context["target_dir"]), root.resolve())
+        self.assertEqual(context["target_dir_reason"], "using the template file's folder")
+
+        plain_hits = [{"rel_path": "linked/decision-note.md", "score": 0.9, "start": 0, "end": 15}]
+        plain_context = build_template_context(root, "decision note", plain_hits, limit=3)
+
+        self.assertEqual(Path(plain_context["target_dir"]), root.resolve())
+        self.assertEqual(plain_context["target_dir_reason"], "using the template file's folder")
+
+    def test_build_template_context_retargeted_symlink_does_not_escape_root(self):
+        root = self.test_dir / "vault"
+        inside = root / "inside"
+        inside.mkdir(parents=True)
+        (inside / "decision-note.md").write_text("# Decision Note\n", encoding="utf-8")
+        (inside / "existing-note.md").write_text("# Existing Note\n", encoding="utf-8")
+
+        outside = self.test_dir / "outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("# Secret\n", encoding="utf-8")
+
+        link = root / "linked"
+        try:
+            link.symlink_to(inside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported on this platform")
+
+        def retarget_after_validation(*args, **kwargs):
+            result = infer_target_dir(*args, **kwargs)
+            link.unlink()
+            link.symlink_to(outside, target_is_directory=True)
+            return result
+
+        hits = [{"rel_path": "linked/decision-note.md", "score": 0.9, "start": 0, "end": 15}]
+        with mock.patch("sem_ctx.creation.infer_target_dir", side_effect=retarget_after_validation):
+            context = build_template_context(root, "decision note", hits, limit=3)
+
+        self.assertEqual(Path(context["target_dir"]), inside.resolve())
+        self.assertEqual([item["name"] for item in context["nearby_files"]], ["existing-note.md"])
+
+    def test_infer_target_dir_clamps_parent_traversal_to_root(self):
+        target_dir, _ = infer_target_dir(self.test_dir, "../templates/decision-note.md")
+
+        self.assertEqual(target_dir, self.test_dir.resolve())
+
+    def test_tokens_preserve_unicode_and_normalize_nfc(self):
+        self.assertEqual(_tokens("café"), {"café"})
+        self.assertEqual(_tokens("cafe\u0301"), {"café"})
+        self.assertEqual(_tokens("note_café"), {"note", "café"})
+
+    def test_non_ascii_template_filename_qualifies_for_matching_query(self):
+        template = self.write_markdown("notes/日本語.md", "# 日本語\n")
+        hits = [{"rel_path": "notes/日本語.md", "score": 0.5, "start": 0, "end": 5}]
+
+        context = build_template_context(self.test_dir, "日本語", hits, limit=3)
+
+        self.assertEqual(Path(context["template_path"]), template.resolve())
+        self.assertEqual(context["template_relative_path"], "notes/日本語.md")
+
     def test_build_template_context_handles_no_candidates(self):
         context = build_template_context(self.test_dir, "meeting note", [], limit=3)
 
@@ -538,6 +689,56 @@ class TestSemCtx(unittest.TestCase):
         self.assertIn("Traceback", err)
         self.assertIn("boom", err)
 
+    def test_cli_keyboard_interrupt_prints_to_stderr_and_exits_130(self):
+        with mock.patch("sem_ctx.cli._run", side_effect=KeyboardInterrupt):
+            code, out, err = self.run_cli("search", "apple", "--json")
+
+        self.assertEqual(code, 130)
+        self.assertEqual(out, "")
+        self.assertIn("Operation cancelled by user.", err)
+
+    def test_resolve_target_dir_rejects_non_string_config_values(self):
+        local_json = self._isolated_cwd / ".sem-ctx.json"
+        for bad_value in (5, False, 0):
+            local_json.write_text(json.dumps({"SEM_CTX_DIR": bad_value}), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                resolve_target_dir(None)
+            self.assertIn(".sem-ctx.json", str(ctx.exception))
+
+            code, _, err = self.run_cli("search", "apple")
+            self.assertEqual(code, 1)
+            self.assertIn("Error:", err)
+            self.assertIn(".sem-ctx.json", err)
+            self.assertNotIn("Traceback", err)
+
+        local_json.unlink()
+        self._isolated_global_config.write_text(json.dumps({"default_dir": 5}), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            resolve_target_dir(None)
+        self.assertIn("Global config 'default_dir'", str(ctx.exception))
+
+    def test_resolve_target_dir_expands_tilde_from_local_configs(self):
+        fake_home = self.test_dir / "fake_home"
+        notes_dir = fake_home / "notes"
+        notes_dir.mkdir(parents=True)
+        os.environ["HOME"] = str(fake_home)
+        os.environ["USERPROFILE"] = str(fake_home)
+
+        local_json = self._isolated_cwd / ".sem-ctx.json"
+        local_json.write_text(json.dumps({"SEM_CTX_DIR": "~/notes"}), encoding="utf-8")
+        self.assertEqual(resolve_target_dir(None), notes_dir.resolve())
+
+        local_json.unlink()
+        (self._isolated_cwd / ".env").write_text("SEM_CTX_DIR=~/notes\n", encoding="utf-8")
+        self.assertEqual(resolve_target_dir(None), notes_dir.resolve())
+
+        (self._isolated_cwd / ".env").unlink()
+        local_json.write_text(json.dumps({"SEM_CTX_DIR": "~unknown/notes"}), encoding="utf-8")
+        with mock.patch.object(Path, "expanduser", side_effect=RuntimeError("Could not determine home directory.")):
+            with self.assertRaises(ValueError) as ctx:
+                resolve_target_dir(None)
+        self.assertIn(".sem-ctx.json", str(ctx.exception))
+
     # --- Indexing robustness (TD-002) ---
 
     def test_broken_symlink_is_skipped_during_indexing(self):
@@ -704,6 +905,78 @@ class TestSemCtx(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("model unavailable", err)
         self.assertEqual(set(load_cache(self.test_dir)["files"]), {"apple.md"})
+
+    def test_search_and_template_warn_when_cache_save_fails(self):
+        self.stub_embeddings()
+        self.write_markdown("apple.md", "Apples are red and crunchy.")
+
+        with mock.patch("sem_ctx.core.save_cache", side_effect=PermissionError("denied")):
+            code, out, err = self.run_cli("--dir", str(self.test_dir), "search", "apple", "--json", "-n", "1")
+            self.assertEqual(code, 0)
+            results = json.loads(out)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(Path(results[0]["path"]).name, "apple.md")
+            self.assertEqual(err.count("Warning: Could not save the index cache"), 1)
+            self.assertIn("denied", err)
+
+            code, out, err = self.run_cli("--dir", str(self.test_dir), "template", "banana note", "--json")
+            self.assertEqual(code, 1)
+            self.assertIsNone(json.loads(out)["template_path"])
+            self.assertEqual(err.count("Warning: Could not save the index cache"), 1)
+            self.assertIn("denied", err)
+
+            self.write_markdown("work-items/work-item-template.md", "# Work Item\n\n## Acceptance Criteria\n")
+            self.write_markdown("work-items/fix-login.md", "# Fix login\n")
+
+            code, out, err = self.run_cli("--dir", str(self.test_dir), "template", "work item", "--json")
+            self.assertEqual(code, 0)
+            context = json.loads(out)
+            self.assertEqual(context["template_relative_path"], "work-items/work-item-template.md")
+            self.assertEqual(err.count("Warning: Could not save the index cache"), 1)
+            self.assertIn("denied", err)
+
+            code, _, err = self.run_cli("--dir", str(self.test_dir), "reindex")
+            self.assertEqual(code, 1)
+            self.assertIn("Error:", err)
+            self.assertIn("denied", err)
+            self.assertNotIn("Warning: Could not save the index cache", err)
+
+    def test_load_cache_returns_empty_when_exists_raises_permission_error(self):
+        cache_file = get_cache_file_path(self.test_dir)
+        original_exists = Path.exists
+
+        def exists_denied_for_cache(path_self, *args, **kwargs):
+            if path_self == cache_file:
+                raise PermissionError("denied")
+            return original_exists(path_self, *args, **kwargs)
+
+        err = StringIO()
+        with mock.patch.object(Path, "exists", exists_denied_for_cache), redirect_stderr(err):
+            cache_data = load_cache(self.test_dir)
+
+        self.assertEqual(cache_data["files"], {})
+        self.assertEqual(cache_data["target_dir"], str(self.test_dir.resolve()))
+        self.assertEqual(err.getvalue(), "")
+
+        # A missing cache file stays silent too.
+        err = StringIO()
+        with redirect_stderr(err):
+            missing_data = load_cache(self.test_dir)
+        self.assertEqual(missing_data["files"], {})
+        self.assertEqual(err.getvalue(), "")
+
+    def test_load_cache_propagates_non_oserror_from_exists(self):
+        cache_file = get_cache_file_path(self.test_dir)
+        original_exists = Path.exists
+
+        def exists_boom_for_cache(path_self, *args, **kwargs):
+            if path_self == cache_file:
+                raise RuntimeError("boom")
+            return original_exists(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "exists", exists_boom_for_cache):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                load_cache(self.test_dir)
 
     # --- Template matching (TD-004, TD-012) ---
 
@@ -905,6 +1178,52 @@ class TestSemCtx(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(agents_path.stat().st_mode), 0o644)
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_cache_and_global_config_use_private_permissions(self):
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
+
+        private_cache_dir = self.test_dir / "private-cache"
+        cache_module.get_cache_dir = lambda: private_cache_dir
+        save_cache(self.test_dir, load_cache(self.test_dir))
+        cache_file = get_cache_file_path(self.test_dir)
+        self.assertEqual(stat.S_IMODE(private_cache_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(cache_file.stat().st_mode), 0o600)
+
+        # Saving again tightens a loosened existing cache file.
+        os.chmod(cache_file, 0o644)
+        save_cache(self.test_dir, load_cache(self.test_dir))
+        self.assertEqual(stat.S_IMODE(cache_file.stat().st_mode), 0o600)
+
+        # New global config is 0600 in a 0700 directory.
+        private_cfg_dir = self.test_dir / "private-cfg"
+        self._isolated_global_config = private_cfg_dir / "config.json"
+        set_default_target_dir(str(self.test_dir))
+        self.assertEqual(stat.S_IMODE(private_cfg_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self._isolated_global_config.stat().st_mode), 0o600)
+
+        # Existing global config keeps the mode the user gave it, and existing dir is not chmodded.
+        os.chmod(private_cfg_dir, 0o755)
+        os.chmod(self._isolated_global_config, 0o640)
+        set_default_target_dir(str(self.test_dir))
+        self.assertEqual(stat.S_IMODE(private_cfg_dir.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(self._isolated_global_config.stat().st_mode), 0o640)
+
+    def test_atomic_write_bytes_opens_temp_file_with_default_mode(self):
+        real_open = os.open
+        seen_modes = []
+
+        def recording_open(path, flags, mode=0o777):
+            seen_modes.append(mode)
+            return real_open(path, flags, mode)
+
+        target = self.test_dir / "secret.json"
+        target.write_bytes(b"{}")
+        with mock.patch.object(os, "open", side_effect=recording_open):
+            atomic_write_bytes(target, b'{"a": 1}', default_mode=0o600)
+
+        self.assertEqual(seen_modes, [0o600])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_install_protocol_new_file_uses_umask_mode(self):
         agents_path = self.test_dir / "AGENTS.md"
         previous_umask = os.umask(0o022)
@@ -964,6 +1283,928 @@ class TestSemCtx(unittest.TestCase):
 
         self.assertIn("Semantic Context Agent Protocol", load_protocol_text())
         self.assertIn("Semantic Context Agent Protocol", agents_path.read_text(encoding="utf-8"))
+
+    # --- Agent instructions and skills setup (`agents install`) ---
+
+    # Use an executable suffix on Windows so generic setup tests bypass
+    # npx.cmd/extensionless shim resolution when mocking subprocess.run.
+    FAKE_NPX = r"C:\Program Files\nodejs\npx.exe" if os.name == "nt" else "/usr/bin/npx"
+
+    def _write_fake_skill(self, project_dir: Path, agent_dir: str = ".agents") -> Path:
+        skill_dir = project_dir / agent_dir / "skills" / SKILL_NAME
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_md = skill_dir / "SKILL.md"
+        if skill_md.exists():
+            skill_md.unlink()
+        skill_md.write_text(f"---\nname: {SKILL_NAME}\ndescription: fake\n---\n", encoding="utf-8")
+        return skill_md
+
+    def test_packaged_skill_loads_with_frontmatter(self):
+        skill_dir = resources.files("sem_ctx").joinpath("skills", SKILL_NAME)
+        with resources.as_file(skill_dir) as materialized:
+            skill_md = materialized / "SKILL.md"
+            self.assertTrue(skill_md.is_file())
+            text = skill_md.read_text(encoding="utf-8")
+
+        self.assertTrue(text.startswith("---\n"))
+        frontmatter = text.split("---\n", 2)[1]
+        self.assertIn(f"name: {SKILL_NAME}\n", frontmatter)
+        self.assertIn("description:", frontmatter)
+        self.assertIn("sem-ctx search", text)
+        self.assertIn("sem-ctx template", text)
+        self.assertIn("SEM_CTX_DIR", text)
+
+    def test_cli_agents_help_and_agents_install_help_skip_prerequisites(self):
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=None):
+            code, out, err = self.run_cli("agents")
+            self.assertEqual(code, 0)
+            self.assertIn("install", out)
+            self.assertEqual(err, "")
+
+            code, out, err = self.run_cli("agents", "install", "--help")
+            self.assertEqual(code, 0)
+            self.assertIn("--agent", out)
+            self.assertIn("--yes", out)
+            self.assertEqual(err, "")
+
+    def test_agents_install_fresh_project_defaults_to_cwd_ignoring_sem_ctx_dir(self):
+        other_notes = self.test_dir / "notes"
+        other_notes.mkdir()
+        os.environ["SEM_CTX_DIR"] = str(other_notes)
+        project_dir = self.test_dir / "my project"
+        project_dir.mkdir()
+        os.chdir(project_dir)
+
+        calls = []
+
+        def fake_run(cmd, cwd, check, shell, env=None):
+            calls.append((cmd, cwd, check, shell, env))
+            self.assertTrue((Path(cmd[4]) / "SKILL.md").is_file())
+            self._write_fake_skill(Path(cwd), ".claude")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, out, err = self.run_cli("agents", "install", "--agent", "claude-code", "--yes")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("created", out)
+        self.assertIn(SKILL_NAME, out)
+        self.assertEqual(len(calls), 1)
+        cmd, cwd, check, shell, _env = calls[0]
+        self.assertFalse(shell)
+        self.assertFalse(check)
+        self.assertEqual(cwd, str(project_dir.resolve()))
+        self.assertEqual(cmd[:4], [self.FAKE_NPX, "--yes", SKILLS_PACKAGE, "add"])
+        self.assertTrue(Path(cmd[4]).is_absolute())
+        self.assertEqual(
+            cmd[5:],
+            [
+                "--skill",
+                SKILL_NAME,
+                "--project",
+                "--copy",
+                "--no-lockfile",
+                "--no-gitignore",
+                "--agent",
+                "claude-code",
+                "--yes",
+            ],
+        )
+        agents_md = project_dir / "AGENTS.md"
+        self.assertTrue(agents_md.is_file())
+        self.assertIn(BEGIN_MARKER, agents_md.read_text(encoding="utf-8"))
+        self.assertFalse((other_notes / "AGENTS.md").exists())
+
+    def test_agents_install_supports_positional_path_and_global_dir_and_rejects_conflict(self):
+        project_a = self.test_dir / "proj a"
+        project_b = self.test_dir / "proj b"
+        project_a.mkdir()
+        project_b.mkdir()
+        seen_cwds = []
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            seen_cwds.append(cwd)
+            self._write_fake_skill(Path(cwd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, _ = self.run_cli("agents", "install", str(project_a))
+            self.assertEqual(code, 0)
+            code, _, _ = self.run_cli("--dir", str(project_b), "agents", "install")
+            self.assertEqual(code, 0)
+            code, _, err = self.run_cli("--dir", str(project_a), "agents", "install", str(project_b))
+            self.assertEqual(code, 1)
+            self.assertIn("Conflicting target directories", err)
+
+        self.assertEqual(seen_cwds, [str(project_a.resolve()), str(project_b.resolve())])
+
+    def test_agents_install_deduplicates_agents_and_omits_yes_by_default(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        seen_cmds = []
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            seen_cmds.append(cmd)
+            self._write_fake_skill(Path(cwd), ".agents")
+            self._write_fake_skill(Path(cwd), ".claude")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, _ = self.run_cli(
+                "agents",
+                "install",
+                str(project_dir),
+                "--agent",
+                "codex",
+                "--agent",
+                "claude-code",
+                "--agent",
+                "codex",
+            )
+
+        self.assertEqual(code, 0)
+        cmd = seen_cmds[0]
+        self.assertEqual(cmd[cmd.index("--agent"):], ["--agent", "codex", "--agent", "claude-code"])
+        # The leading '--yes' belongs to npx, not the skills subcommand at the end.
+        self.assertEqual(cmd.count("--yes"), 1)
+
+    def test_agents_install_preserves_other_tool_block_crlf_and_is_idempotent(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        agents_path = project_dir / "AGENTS.md"
+        other_block = (
+            "<!-- OTHER-TOOL:BEGIN -->\r\n"
+            "Other tool instructions.\r\n"
+            "<!-- OTHER-TOOL:END -->\r\n"
+        )
+        old_block = (
+            f"{BEGIN_MARKER}\r\n"
+            "Old sem-ctx protocol.\r\n"
+            f"{END_MARKER}\r\n"
+        )
+        agents_path.write_bytes(("# Project\r\n\r\n" + other_block + "\r\n" + old_block).encode("utf-8"))
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            self._write_fake_skill(Path(cwd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, out1, _ = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 0)
+            self.assertIn("updated", out1)
+            first_bytes = agents_path.read_bytes()
+
+            code, out2, _ = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 0)
+            self.assertIn("updated", out2)
+            second_bytes = agents_path.read_bytes()
+
+        self.assertEqual(first_bytes, second_bytes)
+        text = first_bytes.decode("utf-8")
+        self.assertIn(other_block, text)
+        self.assertNotIn("Old sem-ctx protocol.", text)
+        self.assertEqual(text.count(BEGIN_MARKER), 1)
+        self.assertEqual(text.count(END_MARKER), 1)
+        self.assertEqual(first_bytes.replace(b"\r\n", b"").count(b"\n"), 0)
+
+    def test_agents_install_rejects_invalid_input_and_markers_before_invoking_npx(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        agents_path = project_dir / "AGENTS.md"
+        broken = f"# Notes\n{BEGIN_MARKER}\norphan\n"
+        agents_path.write_text(broken, encoding="utf-8")
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run") as run_mock:
+            # Orphan marker
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 1)
+            self.assertIn("markers", err)
+            self.assertEqual(agents_path.read_text(encoding="utf-8"), broken)
+
+            # Invalid UTF-8
+            bad_utf8 = b"# Notes\n\xff\xfe\n"
+            agents_path.write_bytes(bad_utf8)
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 1)
+            self.assertIn("UTF-8", err)
+            self.assertEqual(agents_path.read_bytes(), bad_utf8)
+
+            # Fix AGENTS.md, test invalid agent id & missing/non-dir target
+            agents_path.write_text("# Clean\n", encoding="utf-8")
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--agent", "  ")
+            self.assertEqual(code, 1)
+            self.assertIn("empty", err)
+
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--agent=-bad")
+            self.assertEqual(code, 1)
+            self.assertIn("Invalid agent id", err)
+
+            code, _, err = self.run_cli("agents", "install", str(self.test_dir / "missing"))
+            self.assertEqual(code, 1)
+            self.assertIn("does not exist", err)
+
+            code, _, err = self.run_cli("agents", "install", str(agents_path))
+            self.assertEqual(code, 1)
+            self.assertIn("not a directory", err)
+
+            run_mock.assert_not_called()
+
+    def test_agents_install_missing_npx_reports_node_install_hint_without_writing(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=None):
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 1)
+        self.assertIn("npx", err)
+        self.assertIn("nodejs.org", err)
+        self.assertFalse((project_dir / "AGENTS.md").exists())
+
+    def test_agents_install_handles_cancel_child_failure_and_retry(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        responses = [
+            subprocess.CompletedProcess([], 130),
+            subprocess.CompletedProcess([], 2),
+            subprocess.CompletedProcess([], 0),
+        ]
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            proc = responses.pop(0)
+            if proc.returncode == 0:
+                self._write_fake_skill(Path(cwd))
+            return proc
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 130)
+            self.assertIn("cancelled", err)
+            self.assertIn("AGENTS.md was not updated", err)
+            self.assertFalse((project_dir / "AGENTS.md").exists())
+
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 2)
+            self.assertIn("exit code 2", err)
+            self.assertIn("AGENTS.md was not updated", err)
+            self.assertFalse((project_dir / "AGENTS.md").exists())
+
+            code, out, err = self.run_cli("agents", "install", str(project_dir))
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("created", out)
+
+        content = (project_dir / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertEqual(content.count(BEGIN_MARKER), 1)
+        self.assertEqual(content.count(END_MARKER), 1)
+
+    def test_agents_install_keyboard_interrupt_in_runner_leaves_agents_unchanged(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+
+        def interrupted(_cmd, _cwd):
+            raise KeyboardInterrupt
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX):
+            with self.assertRaises(AgentSetupError) as ctx:
+                install_agents(path_arg=str(project_dir), runner=interrupted)
+
+        self.assertEqual(ctx.exception.exit_code, 130)
+        self.assertIn("cancelled", str(ctx.exception))
+        self.assertIn("AGENTS.md was not updated", str(ctx.exception))
+        self.assertFalse((project_dir / "AGENTS.md").exists())
+
+    def test_agents_install_preserves_concurrent_edit_during_skill_install(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        agents_path = project_dir / "AGENTS.md"
+        agents_path.write_text("# Original\n", encoding="utf-8")
+
+        def edit_during_install(cmd, cwd, check, shell, **_kwargs):
+            agents_path.write_text("# Original\n\nAdded while skills ran.\n", encoding="utf-8")
+            self._write_fake_skill(Path(cwd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=edit_during_install):
+            code, _, _ = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 0)
+        content = agents_path.read_text(encoding="utf-8")
+        self.assertIn("Added while skills ran.", content)
+        self.assertEqual(content.count(BEGIN_MARKER), 1)
+        self.assertEqual(content.count(END_MARKER), 1)
+
+    def test_agents_install_reports_partial_failure_when_write_fails_after_skills(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            self._write_fake_skill(Path(cwd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run), \
+                mock.patch("sem_ctx.protocol.atomic_write_bytes", side_effect=PermissionError("read-only")):
+            code, _, err = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 1)
+        self.assertIn(f"Installed the '{SKILL_NAME}' skill", err)
+        self.assertIn("read-only", err)
+        self.assertIn("Re-run 'sem-ctx agents install'", err)
+
+    def test_commit_protocol_update_refuses_to_overwrite_broken_concurrent_edit(self):
+        agents_path = self.test_dir / "AGENTS.md"
+        agents_path.write_text("# Start\n", encoding="utf-8")
+        prepared = prepare_protocol_update(agents_path, protocol_text="# P\n")
+        broken = f"# Start\n{BEGIN_MARKER}\nbroken concurrent edit\n"
+        agents_path.write_text(broken, encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            commit_protocol_update(prepared, protocol_text="# P\n")
+
+        self.assertEqual(agents_path.read_text(encoding="utf-8"), broken)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_agents_install_through_symlink_updates_target_and_keeps_link(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        target = project_dir / "CLAUDE.md"
+        target.write_text("# Claude\n", encoding="utf-8")
+        os.chmod(target, 0o640)
+        link = project_dir / "AGENTS.md"
+        link.symlink_to(target.name)
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            self.assertEqual(cwd, str(project_dir.resolve()))
+            self._write_fake_skill(Path(cwd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, _ = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 0)
+        self.assertTrue(link.is_symlink())
+        self.assertIn(BEGIN_MARKER, target.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+
+    def test_agents_install_zero_exit_without_skill_copy_leaves_agents_unchanged(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+
+        def declined_zero_exit(cmd, cwd, check, shell, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=declined_zero_exit):
+            code, out, err = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("cancelled or did not install", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse((project_dir / "AGENTS.md").exists())
+
+    def test_agents_install_zero_exit_decline_with_existing_skill_does_not_claim_success(self):
+        project_dir = self.test_dir / "proj"
+        project_dir.mkdir()
+        self._write_fake_skill(project_dir, ".agents")
+
+        def declined_zero_exit(cmd, cwd, check, shell, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=declined_zero_exit):
+            code, out, err = self.run_cli("agents", "install", str(project_dir))
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("cancelled or did not install", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse((project_dir / "AGENTS.md").exists())
+
+    def test_agents_install_windows_npx_cmd_resolves_to_node_and_npx_cli_js(self):
+        win_node_dir = self.test_dir / "Tools & SDKs" / "node %1"
+        npx_cmd = win_node_dir / "npx.cmd"
+        node_exe = win_node_dir / "node.exe"
+        npx_cli_js = win_node_dir / "node_modules" / "npm" / "bin" / "npx-cli.js"
+        npx_cli_js.parent.mkdir(parents=True)
+        npx_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        node_exe.write_text("", encoding="utf-8")
+        npx_cli_js.write_text("", encoding="utf-8")
+
+        skill_source = self.test_dir / "pkg (a & b) %TEMP%!^" / "sem-ctx"
+        with mock.patch("sem_ctx.agents._is_windows", return_value=True):
+            prefix = resolve_npx_command(str(npx_cmd))
+        self.assertEqual(prefix, [str(node_exe.resolve()), str(npx_cli_js.resolve())])
+
+        cmd = build_skills_command(prefix, skill_source, agents=["claude-code"], yes=True)
+        self.assertEqual(cmd[:2], [str(node_exe.resolve()), str(npx_cli_js.resolve())])
+        self.assertEqual(cmd[5], str(skill_source))
+        self.assertEqual(cmd[cmd.index("--agent") + 1], "claude-code")
+
+    def test_agents_install_windows_npx_cmd_uses_npm_prefix_js_fallback(self):
+        win_node_dir = self.test_dir / "node-bin"
+        prefix_dir = self.test_dir / "npm-prefix"
+        npx_cmd = win_node_dir / "npx.cmd"
+        node_exe = win_node_dir / "node.exe"
+        prefix_js = win_node_dir / "node_modules" / "npm" / "bin" / "npm-prefix.js"
+        prefix_cli_js = prefix_dir / "node_modules" / "npm" / "bin" / "npx-cli.js"
+        prefix_js.parent.mkdir(parents=True)
+        prefix_cli_js.parent.mkdir(parents=True)
+        npx_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        node_exe.write_text("", encoding="utf-8")
+        prefix_js.write_text("", encoding="utf-8")
+        prefix_cli_js.write_text("", encoding="utf-8")
+
+        def fake_prefix_run(cmd, capture_output, text, check, shell):
+            self.assertEqual(cmd, [str(node_exe.resolve()), str(prefix_js.resolve())])
+            self.assertFalse(shell)
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{prefix_dir}\n", stderr="")
+
+        with mock.patch("sem_ctx.agents._is_windows", return_value=True), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_prefix_run):
+            prefix = resolve_npx_command(str(npx_cmd))
+
+        self.assertEqual(prefix, [str(node_exe.resolve()), str(prefix_cli_js.resolve())])
+
+    def test_agents_install_windows_npx_cmd_refuses_shell_fallback_when_cli_missing(self):
+        win_node_dir = self.test_dir / "broken-node"
+        win_node_dir.mkdir()
+        npx_cmd = win_node_dir / "npx.cmd"
+        node_exe = win_node_dir / "node.exe"
+        npx_cmd.write_text("@echo off\r\n", encoding="utf-8")
+        node_exe.write_text("", encoding="utf-8")
+
+        with mock.patch("sem_ctx.agents._is_windows", return_value=True), \
+                mock.patch("sem_ctx.agents.subprocess.run") as run_mock:
+            with self.assertRaises(AgentSetupError) as ctx:
+                resolve_npx_command(str(npx_cmd))
+
+        self.assertIn("npx-cli.js", str(ctx.exception))
+        self.assertIn("nodejs.org", str(ctx.exception))
+        run_mock.assert_not_called()
+
+        # Also fail cleanly when node itself is missing.
+        node_exe.unlink()
+        with mock.patch("sem_ctx.agents._is_windows", return_value=True), \
+                mock.patch("sem_ctx.agents.shutil.which", return_value=None):
+            with self.assertRaises(AgentSetupError) as ctx:
+                resolve_npx_command(str(npx_cmd))
+        self.assertIn("node", str(ctx.exception).lower())
+        self.assertIn("nodejs.org", str(ctx.exception))
+
+    def test_run_skills_installer_sets_isolated_xdg_state_home_to_suppress_find_skills(self):
+        seen_state_homes = []
+
+        def fake_run(cmd, cwd, check, shell, env=None):
+            self.assertIsNotNone(env)
+            state_home = Path(env["XDG_STATE_HOME"])
+            seen_state_homes.append(state_home)
+            lock_path = state_home / "skills" / ".skill-lock.json"
+            self.assertTrue(lock_path.is_file())
+            lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertEqual(lock_data["version"], 3)
+            self.assertEqual(lock_data["skills"], {})
+            self.assertTrue(lock_data["dismissed"]["findSkillsPrompt"])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            run_skills_installer([self.FAKE_NPX, "--version"], self.test_dir)
+
+        self.assertEqual(len(seen_state_homes), 1)
+        self.assertFalse(seen_state_homes[0].exists())
+
+    def test_agents_install_recognizes_eve_subagent_skill_directory(self):
+        project_dir = self.test_dir / "eve-proj"
+        project_dir.mkdir()
+
+        def install_eve_subagent(cmd, cwd, check, shell, **_kwargs):
+            self._write_fake_skill(Path(cwd), "agent/subagents/reviewer")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def declined_zero_exit(cmd, cwd, check, shell, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0)
+
+        # Fresh install into an Eve subagent directory succeeds and writes AGENTS.md.
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=install_eve_subagent):
+            code, out, err = self.run_cli("agents", "install", str(project_dir), "--agent", "eve")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("created", out)
+        agents_path = project_dir / "AGENTS.md"
+        self.assertTrue(agents_path.is_file())
+        self.assertIn(BEGIN_MARKER, agents_path.read_text(encoding="utf-8"))
+
+        # Zero-exit decline with an existing Eve subagent skill does not update AGENTS.md.
+        agents_path.unlink()
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=declined_zero_exit):
+            code, out, err = self.run_cli("agents", "install", str(project_dir), "--agent", "eve")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("cancelled or did not install", err)
+        self.assertFalse(agents_path.exists())
+
+        # Repeat install that replaces the Eve subagent skill succeeds and writes AGENTS.md.
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=install_eve_subagent):
+            code, out, err = self.run_cli("agents", "install", str(project_dir), "--agent", "eve")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertTrue(agents_path.is_file())
+        self.assertEqual(agents_path.read_text(encoding="utf-8").count(BEGIN_MARKER), 1)
+
+    def test_windows_exe_fake_npx_bypasses_shim_resolution(self):
+        fake_win_npx = r"C:\Program Files\nodejs\npx.exe"
+        with mock.patch("sem_ctx.agents._is_windows", return_value=True), \
+                mock.patch("sem_ctx.agents.shutil.which", return_value=None):
+            self.assertEqual(resolve_npx_command(fake_win_npx), [fake_win_npx])
+
+    def test_agents_install_rejects_partial_install_on_category_conflict_and_completes_on_retry(self):
+        project_dir = self.test_dir / "conflict-proj"
+        nested_skill = project_dir / ".claude" / "skills" / SKILL_NAME / "nested" / "SKILL.md"
+        nested_skill.parent.mkdir(parents=True)
+        nested_skill.write_text("---\nname: nested\ndescription: nested\n---\n", encoding="utf-8")
+        agents_path = project_dir / "AGENTS.md"
+
+        def install_skipping_conflict(cmd, cwd, check, shell, **_kwargs):
+            cwd_path = Path(cwd)
+            self._write_fake_skill(cwd_path, ".agents")
+            claude_dest = cwd_path / ".claude" / "skills" / SKILL_NAME
+            if not (claude_dest.is_dir() and not (claude_dest / "SKILL.md").exists()):
+                self._write_fake_skill(cwd_path, ".claude")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=install_skipping_conflict):
+            code, out, err = self.run_cli(
+                "agents",
+                "install",
+                str(project_dir),
+                "--agent",
+                "codex",
+                "--agent",
+                "claude-code",
+                "--yes",
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("incomplete", err)
+        self.assertIn("codex (.agents/skills/sem-ctx/SKILL.md)", err)
+        self.assertIn("claude-code (.claude/skills/sem-ctx/SKILL.md)", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse(agents_path.exists())
+        self.assertTrue(nested_skill.is_file())
+
+        # Resolve the category conflict and retry setup.
+        moved_dir = project_dir / ".claude" / "skills" / f"{SKILL_NAME}-backup"
+        (project_dir / ".claude" / "skills" / SKILL_NAME).rename(moved_dir)
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=install_skipping_conflict):
+            code, out, err = self.run_cli(
+                "agents",
+                "install",
+                str(project_dir),
+                "--agent",
+                "codex",
+                "--agent",
+                "claude-code",
+                "--yes",
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("created", out)
+        self.assertTrue((project_dir / ".agents" / "skills" / SKILL_NAME / "SKILL.md").is_file())
+        self.assertTrue((project_dir / ".claude" / "skills" / SKILL_NAME / "SKILL.md").is_file())
+        self.assertTrue((moved_dir / "nested" / "SKILL.md").is_file())
+        content = agents_path.read_text(encoding="utf-8")
+        self.assertEqual(content.count(BEGIN_MARKER), 1)
+        self.assertEqual(content.count(END_MARKER), 1)
+
+    def test_agents_install_shared_universal_dir_and_missing_eve_destination(self):
+        project_dir = self.test_dir / "shared-proj"
+        project_dir.mkdir()
+        agents_path = project_dir / "AGENTS.md"
+
+        def install_universal_only(cmd, cwd, check, shell, **_kwargs):
+            self._write_fake_skill(Path(cwd), ".agents")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=install_universal_only):
+            # Two universal agents share .agents/skills, so one copy satisfies both.
+            code, _, err = self.run_cli(
+                "agents",
+                "install",
+                str(project_dir),
+                "--agent",
+                "codex",
+                "--agent",
+                "cursor",
+                "--yes",
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertTrue(agents_path.is_file())
+
+            # Adding eve without updating agent/skills or agent/subagents/*/skills fails.
+            agents_path.unlink()
+            code, out, err = self.run_cli(
+                "agents",
+                "install",
+                str(project_dir),
+                "--agent",
+                "codex",
+                "--agent",
+                "eve",
+                "--yes",
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertIn("codex (.agents/skills/sem-ctx/SKILL.md)", err)
+            self.assertIn("eve (agent/skills/sem-ctx/SKILL.md)", err)
+            self.assertFalse(agents_path.exists())
+
+    def test_agents_install_configured_defaults_rejects_partial_install_and_completes_on_retry(self):
+        project_dir = self.test_dir / "defaults-conflict-proj"
+        project_dir.mkdir()
+        (project_dir / "skills.config.yaml").write_text(
+            "agents:\n  default: [codex, claude-code]\n",
+            encoding="utf-8",
+        )
+        nested_skill = project_dir / ".claude" / "skills" / SKILL_NAME / "nested" / "SKILL.md"
+        nested_skill.parent.mkdir(parents=True)
+        nested_skill.write_text("---\nname: nested\ndescription: nested\n---\n", encoding="utf-8")
+        agents_path = project_dir / "AGENTS.md"
+        os.environ["XDG_CONFIG_HOME"] = str(self.test_dir / "empty-xdg-config")
+        os.environ.pop("SKILLS_CONFIG", None)
+        os.environ.pop("SKILLS_NO_CONFIG", None)
+
+        seen_cmds = []
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            seen_cmds.append(cmd)
+            self.assertEqual(cwd, str(project_dir.resolve()))
+            self.assertFalse(shell)
+            if cmd[3] == "config":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {"config": {"agents": {"default": ["codex", "claude-code"]}}}
+                    ),
+                    stderr="",
+                )
+            cwd_path = Path(cwd)
+            self._write_fake_skill(cwd_path, ".agents")
+            claude_dest = cwd_path / ".claude" / "skills" / SKILL_NAME
+            if not (claude_dest.is_dir() and not (claude_dest / "SKILL.md").exists()):
+                self._write_fake_skill(cwd_path, ".claude")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, out, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(seen_cmds[0], [self.FAKE_NPX, "--yes", SKILLS_PACKAGE, "config", "list", "--json"])
+        self.assertEqual(seen_cmds[1][3], "add")
+        self.assertNotIn("--agent", seen_cmds[1])
+        self.assertIn("incomplete", err)
+        self.assertIn("codex (.agents/skills/sem-ctx/SKILL.md)", err)
+        self.assertIn("claude-code (.claude/skills/sem-ctx/SKILL.md)", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse(agents_path.exists())
+
+        # Resolve the category conflict and retry with configured defaults.
+        moved_dir = project_dir / ".claude" / "skills" / f"{SKILL_NAME}-backup"
+        (project_dir / ".claude" / "skills" / SKILL_NAME).rename(moved_dir)
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, out, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("created", out)
+        self.assertTrue((project_dir / ".agents" / "skills" / SKILL_NAME / "SKILL.md").is_file())
+        self.assertTrue((project_dir / ".claude" / "skills" / SKILL_NAME / "SKILL.md").is_file())
+        content = agents_path.read_text(encoding="utf-8")
+        self.assertEqual(content.count(BEGIN_MARKER), 1)
+        self.assertEqual(content.count(END_MARKER), 1)
+
+    def test_agents_install_configured_defaults_respects_include_exclude_and_no_config(self):
+        project_dir = self.test_dir / "defaults-filter-proj"
+        project_dir.mkdir()
+        (project_dir / "skills.config.yaml").write_text(
+            "agents:\n  default: [codex, claude-code]\n  exclude: [claude-code]\n",
+            encoding="utf-8",
+        )
+        agents_path = project_dir / "AGENTS.md"
+        os.environ["XDG_CONFIG_HOME"] = str(self.test_dir / "empty-xdg-config")
+        os.environ.pop("SKILLS_CONFIG", None)
+        os.environ.pop("SKILLS_NO_CONFIG", None)
+
+        seen_subcommands = []
+
+        def fake_run(cmd, cwd, check, shell, **_kwargs):
+            seen_subcommands.append(cmd[3])
+            if cmd[3] == "config":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "config": {
+                                "agents": {
+                                    "default": ["codex", "claude-code"],
+                                    "exclude": ["claude-code"],
+                                }
+                            }
+                        }
+                    ),
+                    stderr="",
+                )
+            self._write_fake_skill(Path(cwd), ".agents")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        # Excluded default (claude-code) is not required.
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(seen_subcommands, ["config", "add"])
+        self.assertTrue(agents_path.is_file())
+
+        # Explicit --agent bypasses config list --json.
+        seen_subcommands.clear()
+        agents_path.unlink()
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, err = self.run_cli(
+                "agents", "install", str(project_dir), "--agent", "codex", "--yes"
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(seen_subcommands, ["add"])
+
+        # SKILLS_NO_CONFIG=1 skips config list --json even when skills.config.yaml exists.
+        seen_subcommands.clear()
+        agents_path.unlink()
+        os.environ["SKILLS_NO_CONFIG"] = "1"
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=fake_run):
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertEqual(seen_subcommands, ["add"])
+
+    def test_agents_install_configured_defaults_include_filter_and_config_errors(self):
+        project_dir = self.test_dir / "defaults-err-proj"
+        project_dir.mkdir()
+        (project_dir / "skills.config.yaml").write_text("agents:\n  default: [codex]\n", encoding="utf-8")
+        agents_path = project_dir / "AGENTS.md"
+        os.environ["XDG_CONFIG_HOME"] = str(self.test_dir / "empty-xdg-config")
+        os.environ.pop("SKILLS_CONFIG", None)
+        os.environ.pop("SKILLS_NO_CONFIG", None)
+
+        # agents.include narrows defaults to only claude-code.
+        def include_only_claude(cmd, cwd, check, shell, **_kwargs):
+            if cmd[3] == "config":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "config": {
+                                "agents": {
+                                    "default": ["codex", "claude-code"],
+                                    "include": ["claude-code"],
+                                }
+                            }
+                        }
+                    ),
+                    stderr="",
+                )
+            self._write_fake_skill(Path(cwd), ".agents")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=include_only_claude):
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("claude-code (.claude/skills/sem-ctx/SKILL.md)", err)
+        self.assertNotIn("codex (.agents/skills/sem-ctx/SKILL.md)", err)
+        self.assertFalse(agents_path.exists())
+
+        # Failing config read aborts before running add or updating AGENTS.md.
+        seen_subcommands = []
+
+        def config_fail(cmd, cwd, check, shell, **_kwargs):
+            seen_subcommands.append(cmd[3])
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="bad YAML")
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=config_fail):
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(seen_subcommands, ["config"])
+        self.assertIn("bad YAML", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse(agents_path.exists())
+
+        # Invalid JSON from config list --json aborts before running add.
+        seen_subcommands.clear()
+
+        def config_bad_json(cmd, cwd, check, shell, **_kwargs):
+            seen_subcommands.append(cmd[3])
+            return subprocess.CompletedProcess(cmd, 0, stdout="{not json", stderr="")
+
+        with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                mock.patch("sem_ctx.agents.subprocess.run", side_effect=config_bad_json):
+            code, _, err = self.run_cli("agents", "install", str(project_dir), "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(seen_subcommands, ["config"])
+        self.assertIn("Could not parse", err)
+        self.assertIn("AGENTS.md was not updated", err)
+        self.assertFalse(agents_path.exists())
+
+    def test_agents_install_include_without_default_and_wildcard_reject_partial_and_retry(self):
+        project_dir = self.test_dir / "include-wildcard-proj"
+        project_dir.mkdir()
+        (project_dir / "skills.config.yaml").write_text(
+            "agents:\n  include: [codex, claude-code]\n",
+            encoding="utf-8",
+        )
+        agents_path = project_dir / "AGENTS.md"
+        os.environ["XDG_CONFIG_HOME"] = str(self.test_dir / "empty-xdg-config")
+        os.environ.pop("SKILLS_CONFIG", None)
+        os.environ.pop("SKILLS_NO_CONFIG", None)
+
+        def make_runner(write_claude: bool):
+            def fake_run(cmd, cwd, check, shell, **_kwargs):
+                if cmd[3] == "config":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps(
+                            {"config": {"agents": {"include": ["codex", "claude-code"]}}}
+                        ),
+                        stderr="",
+                    )
+                self._write_fake_skill(Path(cwd), ".agents")
+                if write_claude:
+                    self._write_fake_skill(Path(cwd), ".claude")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            return fake_run
+
+        for extra_args in ((), ("--agent", "*")):
+            with self.subTest(extra_args=extra_args):
+                if agents_path.exists():
+                    agents_path.unlink()
+                for stale in (project_dir / ".agents", project_dir / ".claude"):
+                    if stale.exists():
+                        shutil.rmtree(stale)
+
+                # Partial install writes Codex only; Claude Code skipped.
+                with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                        mock.patch("sem_ctx.agents.subprocess.run", side_effect=make_runner(False)):
+                    code, _, err = self.run_cli(
+                        "agents", "install", str(project_dir), *extra_args, "--yes"
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("Installed for: codex (.agents/skills/sem-ctx/SKILL.md)", err)
+                self.assertIn("Missing or skipped for: claude-code (.claude/skills/sem-ctx/SKILL.md)", err)
+                self.assertIn("AGENTS.md was not updated", err)
+                self.assertFalse(agents_path.exists())
+
+                # Retry after resolving the conflict writes both copies and AGENTS.md.
+                with mock.patch("sem_ctx.agents.shutil.which", return_value=self.FAKE_NPX), \
+                        mock.patch("sem_ctx.agents.subprocess.run", side_effect=make_runner(True)):
+                    code, _, err = self.run_cli(
+                        "agents", "install", str(project_dir), *extra_args, "--yes"
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(err, "")
+                self.assertTrue(agents_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

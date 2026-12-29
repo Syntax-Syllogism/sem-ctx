@@ -1,7 +1,9 @@
 # Configuration and Target Directory
 
-Every command except `set-default` and `install-protocol` needs a target
-directory: the folder of markdown files to index. User-facing rules are in
+Every command except `set-default`, `install-protocol`, and `agents install`
+needs a target directory: the folder of markdown files to index. `agents install`
+targets the project directory instead and ignores these sources (see
+[agent-protocol.md](agent-protocol.md)). User-facing rules are in
 [README.md](../README.md#configuration--target-directory-resolution). This file
 records the as-built behavior that the README does not spell out.
 
@@ -33,7 +35,12 @@ ways to provide a directory.
   location are not searched for `.env` or `.sem-ctx.json`.
 - **`.env` is read with `dotenv_values`.** It never modifies `os.environ`, so the
   file cannot change the environment of other code in the process.
-- **The result is always absolute**: `Path(value).resolve()`.
+- **Non-string config values are errors.** In `.sem-ctx.json` and global
+  config, only `None` and `""` count as unset. Other non-string values (such as
+  `0`, `5`, or `false`) raise `ValueError` naming the source.
+- **The result is always absolute and `~`-expanded**:
+  `Path(value).expanduser().resolve()`. An unexpandable `~user` raises
+  `ValueError` naming the source.
 
 ## Global Config Writes
 
@@ -44,10 +51,14 @@ directory, then writes `default_dir` into the global config:
 - An existing file that cannot be read or parsed, or whose top level is not a
   JSON object, raises `ConfigError` and is left unchanged. The message asks the
   user to fix or remove the file.
-- The write goes through `atomic_write_bytes`, so the file is never half-written.
+- The write goes through `atomic_write_bytes` with `default_mode=0o600`, so the
+  file is never half-written. A new config file is created with mode `0600`; an
+  existing config file keeps its mode.
 - If the config path is a symlink, the write goes to the resolved target. The
   link stays a link and its target is updated.
-- The config directory is created if missing.
+- A missing `sem-ctx` config directory is created with mode `0700`. A missing
+  `~/.config` above it uses the umask default. Existing directories are not
+  changed.
 
 ## Tests
 

@@ -20,15 +20,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           enable-cache: true
 
@@ -37,6 +39,13 @@ jobs:
 
       - name: Test
         run: uv run python -m unittest discover -s tests
+
+      # Downloads the embedding model (about 130 MB), so run it only in the public repo.
+      - name: Check chunk sizes against the model window
+        if: github.repository == 'Syntax-Syllogism/sem-ctx'
+        env:
+          SEM_CTX_REAL_MODEL_TESTS: '1'
+        run: uv run python -m unittest discover -s tests -k test_chunks_fit_model_window_with_real_tokenizer
 
       - name: Check CLI
         run: uv run sem-ctx --help

@@ -1,8 +1,9 @@
 # Template Lookup
 
 How `sem-ctx template <query>` picks a template, a target folder, and nearby
-examples. Public usage and the JSON shape agents rely on are in
-[README.md](../README.md) and [agent-protocol.md](agent-protocol.md). Code:
+examples. Public usage is in [README.md](../README.md), the agent-facing summary
+is in [agent-protocol.md](agent-protocol.md), and the JSON keys are listed under
+Output Contract below. Code:
 `sem_ctx/creation.py` (ranking and context) and `sem_ctx/core.py`
 (`template_hits`, which supplies the scored candidates).
 
@@ -21,11 +22,11 @@ The command never writes files. It returns context, and the agent creates the fi
 
 ## Tokens
 
-`_tokens(text)` lowercases, splits on anything that is not `a-z` or `0-9`, and
-drops a trailing `s` from tokens longer than three characters. So `templates`,
-`template`, and `scaffolds` compare equal to `template` and `scaffold`.
-
-Non-ASCII letters are split out, not kept: `café` yields the token `caf`.
+`_tokens(text)` normalizes text to NFC, lowercases it, splits on Unicode
+non-word characters and underscores (`r"[\W_]+"`), and drops a trailing `s` from
+tokens longer than three characters. So `templates`, `template`, and
+`scaffolds` compare equal to `template` and `scaffold`, and non-ASCII names such
+as `café` stay a single token.
 
 Markers (after stemming):
 
@@ -64,17 +65,17 @@ semantic order.
 
 ## Target Folder
 
-`infer_target_dir` decides where a new item goes:
+`infer_target_dir` computes the candidate folder from the unresolved relative
+path under the resolved target root (so a symlinked template file cannot move
+the target outside the root), applies the marker rule below, checks that the
+resolved destination stays inside that root, and returns that resolved path
+(otherwise returning the root with reason `using the template file's folder`):
 
-- If the template's **parent** folder name has a template marker, the target is
-  the parent's parent (reason: `template is inside a template folder, so using its
-  parent folder`).
-- Otherwise the target is the template's own folder (reason: `using the template
-  file's folder`).
-
-Known quirk: the marker check looks at the parent folder's *name*, even when the
-parent is the search root. A root-level template (it qualifies by filename) in a
-search directory named `templates/` therefore targets that directory's parent.
+- If the template's **parent** folder is strictly inside the target root and its
+  name has a template marker, the target is the parent's parent (reason:
+  `template is inside a template folder, so using its parent folder`).
+- Otherwise the target is the template's own folder, which is the target root
+  for a root-level template (reason: `using the template file's folder`).
 
 ## Nearby Files and Naming Notes
 

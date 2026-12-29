@@ -14,24 +14,12 @@ htmlcov/
 # Local sem-ctx config
 .sem-ctx.json
 
-node_modules/
 dist/
-dist-server/
 build/
-lib/
-*.tsbuildinfo
-coverage/
-.nyc_output/
-*.xunit.xml
-.eslintcache
-.cache/
 *.log
-npm-error.log
-yarn-error.log
 .env
 .env.*
 !.env.example
-.npmrc
 .DS_Store
 .idea/
 .history/

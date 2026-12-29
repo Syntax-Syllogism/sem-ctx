@@ -812,7 +812,7 @@ wheels = [
 
 [[package]]
 name = "sem-ctx"
-version = "0.1.5"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastembed" },
@@ -822,7 +822,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastembed", specifier = ">=0.9.1" },
+    { name = "fastembed", specifier = ">=0.9.1,<0.11" },
     { name = "numpy" },
     { name = "python-dotenv" },
 ]

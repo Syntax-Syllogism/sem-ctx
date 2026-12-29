@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Optional
@@ -10,6 +11,14 @@ END_MARKER = "<!-- SEM-CTX-PROTOCOL:END -->"
 
 # Canonical agent protocol, packaged with sem_ctx so installed and editable copies match.
 PROTOCOL_RESOURCE = "protocol.md"
+
+
+@dataclass(frozen=True)
+class PreparedProtocolUpdate:
+    path: Path
+    original_bytes: Optional[bytes]
+    updated_bytes: bytes
+    created: bool
 
 
 def load_protocol_text() -> str:
@@ -31,23 +40,25 @@ def render_agents_block(protocol_text: str) -> str:
     return f"{BEGIN_MARKER}\n{protocol_text.strip()}\n{END_MARKER}"
 
 
-def install_protocol(path: Optional[str] = None, protocol_text: Optional[str] = None) -> tuple[Path, bool]:
+def prepare_protocol_update(
+    agents_path: Path,
+    protocol_text: Optional[str] = None,
+) -> PreparedProtocolUpdate:
     """
-    Inserts or replaces the managed protocol block in AGENTS.md.
-    Raises ValueError without writing anything if the file cannot be safely
-    updated: invalid UTF-8, or unmatched, duplicate or reversed markers.
-    Text outside the markers, including line endings, is preserved.
+    Reads AGENTS.md, validates UTF-8 and managed markers, and computes the
+    replacement bytes without mutating disk.
     """
-    agents_path = resolve_agents_path(path)
     protocol = protocol_text if protocol_text is not None else load_protocol_text()
 
     exists = agents_path.exists()
     if exists:
+        original_bytes = agents_path.read_bytes()
         try:
-            existing = agents_path.read_bytes().decode("utf-8")
+            existing = original_bytes.decode("utf-8")
         except UnicodeDecodeError as e:
             raise ValueError(f"'{agents_path}' is not valid UTF-8; refusing to rewrite it ({e}).") from e
     else:
+        original_bytes = None
         existing = ""
 
     newline = "\r\n" if "\r\n" in existing else "\n"
@@ -79,5 +90,39 @@ def install_protocol(path: Optional[str] = None, protocol_text: Optional[str] = 
         updated = block + newline
         created = not exists
 
-    atomic_write_bytes(agents_path, updated.encode("utf-8"))
-    return agents_path, created
+    return PreparedProtocolUpdate(
+        path=agents_path,
+        original_bytes=original_bytes,
+        updated_bytes=updated.encode("utf-8"),
+        created=created,
+    )
+
+
+def commit_protocol_update(
+    prepared: PreparedProtocolUpdate,
+    protocol_text: Optional[str] = None,
+) -> bool:
+    """
+    Writes a prepared protocol update atomically. If AGENTS.md changed since it
+    was prepared, re-reads, re-validates, and merges against the new content so
+    concurrent edits are preserved. Returns whether the file was newly created.
+    """
+    current_bytes = prepared.path.read_bytes() if prepared.path.exists() else None
+    if current_bytes != prepared.original_bytes:
+        prepared = prepare_protocol_update(prepared.path, protocol_text=protocol_text)
+
+    atomic_write_bytes(prepared.path, prepared.updated_bytes)
+    return prepared.created
+
+
+def install_protocol(path: Optional[str] = None, protocol_text: Optional[str] = None) -> tuple[Path, bool]:
+    """
+    Inserts or replaces the managed protocol block in AGENTS.md.
+    Raises ValueError without writing anything if the file cannot be safely
+    updated: invalid UTF-8, or unmatched, duplicate or reversed markers.
+    Text outside the markers, including line endings, is preserved.
+    """
+    agents_path = resolve_agents_path(path)
+    prepared = prepare_protocol_update(agents_path, protocol_text=protocol_text)
+    atomic_write_bytes(agents_path, prepared.updated_bytes)
+    return agents_path, prepared.created

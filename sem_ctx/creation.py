@@ -1,4 +1,6 @@
+import os
 import re
+import unicodedata
 from pathlib import Path
 
 from sem_ctx.core import get_snippet
@@ -10,7 +12,8 @@ def _stem(token: str) -> str:
 
 
 def _tokens(text: str) -> set[str]:
-    return {_stem(token) for token in re.split(r"[^a-z0-9]+", text.lower()) if token}
+    normalized = unicodedata.normalize("NFC", text).lower()
+    return {_stem(token) for token in re.split(r"[\W_]+", normalized) if token}
 
 
 TEMPLATE_MARKERS = frozenset(_stem(word) for word in ("template", "templates", "boilerplate", "scaffold"))
@@ -70,13 +73,30 @@ def _is_template_candidate(query: str, rel_path: str, reasons: list[str]) -> boo
 
 
 def infer_target_dir(target_dir: Path, template_rel_path: str) -> tuple[Path, str]:
-    template_path = (target_dir / template_rel_path).resolve()
-    parent = template_path.parent
+    root = target_dir.resolve()
+    # Do not resolve the template file itself so a symlink cannot escape root.
+    parent = (root / template_rel_path).parent
+    if ".." in parent.parts:
+        parent = Path(os.path.normpath(parent))
+    try:
+        parent.relative_to(root)
+    except ValueError:
+        return root, "using the template file's folder"
 
-    if _tokens(parent.name) & TEMPLATE_MARKERS:
-        return parent.parent, "template is inside a template folder, so using its parent folder"
+    if parent != root and _tokens(parent.name) & TEMPLATE_MARKERS:
+        candidate = parent.parent
+        reason = "template is inside a template folder, so using its parent folder"
+    else:
+        candidate = parent
+        reason = "using the template file's folder"
 
-    return parent, "using the template file's folder"
+    resolved_candidate = candidate.resolve()
+    try:
+        resolved_candidate.relative_to(root)
+    except ValueError:
+        return root, "using the template file's folder"
+
+    return resolved_candidate, reason
 
 
 def list_sibling_markdown_files(target_dir: Path, template_path: Path, limit: int = 8) -> list[dict]:
@@ -196,7 +216,7 @@ def build_template_context(
     context.update({
         "template_path": str(template_path),
         "template_relative_path": best["relative_path"],
-        "target_dir": str(target_folder.resolve()),
+        "target_dir": str(target_folder),
         "target_dir_reason": target_folder_reason,
         "template": template,
     })

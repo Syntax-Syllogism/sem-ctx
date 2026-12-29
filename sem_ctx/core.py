@@ -217,11 +217,21 @@ def incremental_update_index(target_dir: Path, cache_data: dict) -> tuple[dict, 
 
 
 def refresh_index(target_dir: Path) -> dict:
-    """Loads the cache, brings it up to date with the directory, and saves it if it changed."""
+    """
+    Loads the cache, brings it up to date with the directory, and saves it if it changed.
+    A failed cache save warns on stderr and still returns the in-memory index.
+    """
     cache_data = load_cache(target_dir)
     cache_data, changed = incremental_update_index(target_dir, cache_data)
     if changed:
-        save_cache(target_dir, cache_data)
+        try:
+            save_cache(target_dir, cache_data)
+        except OSError as e:
+            print(
+                f"Warning: Could not save the index cache ({e}). Files will be indexed again on the next run.",
+                flush=True,
+                file=sys.stderr,
+            )
     return cache_data
 
 

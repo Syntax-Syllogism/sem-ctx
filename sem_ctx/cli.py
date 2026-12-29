@@ -4,6 +4,7 @@ import argparse
 import traceback
 
 from sem_ctx import __version__
+from sem_ctx.agents import AgentSetupError, install_agents
 from sem_ctx.config import (
     ConfigError,
     ContextDirectoryNotResolvedError,
@@ -63,6 +64,36 @@ def main():
         help="Path to AGENTS.md or a directory containing it (default: ./AGENTS.md)."
     )
 
+    # Subcommand: agents
+    parser_agents = subparsers.add_parser(
+        "agents",
+        help="Manages coding agent instructions and skills."
+    )
+    agents_subparsers = parser_agents.add_subparsers(
+        dest="agents_command",
+        help="Available agent subcommands"
+    )
+    parser_agents_install = agents_subparsers.add_parser(
+        "install",
+        help="Installs the sem-ctx AGENTS.md protocol block and agent skill into a project."
+    )
+    parser_agents_install.add_argument(
+        "path",
+        nargs="?",
+        help="Target project directory (default: current working directory)."
+    )
+    parser_agents_install.add_argument(
+        "--agent",
+        action="append",
+        metavar="ID",
+        help="Agent ID to install the skill for via the skills CLI (repeatable)."
+    )
+    parser_agents_install.add_argument(
+        "-y", "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompts in the skills CLI."
+    )
+
     # Subcommand: search
     parser_search = subparsers.add_parser(
         "search",
@@ -118,11 +149,18 @@ def main():
         parser.print_help()
         sys.exit(0)
 
+    if args.command == "agents" and not args.agents_command:
+        parser_agents.print_help()
+        sys.exit(0)
+
     try:
         _run(args)
     except KeyboardInterrupt:
-        print("\nOperation cancelled by user.")
+        print("\nOperation cancelled by user.", file=sys.stderr)
         sys.exit(130)
+    except AgentSetupError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(e.exit_code)
     except (ConfigError, ContextDirectoryNotResolvedError, OSError, ValueError) as e:
         # Expected failures the user can fix: a short message, no traceback.
         print(f"Error: {e}", file=sys.stderr)
@@ -148,6 +186,22 @@ def _run(args) -> None:
         action = "created" if created else "updated"
         print(f"Success: {action} Semantic Context agent protocol in: {agents_path}")
         return
+
+    # Command: agents
+    if args.command == "agents":
+        if args.agents_command == "install":
+            result = install_agents(
+                dir_arg=args.dir,
+                path_arg=args.path,
+                agents=args.agent,
+                yes=args.yes,
+            )
+            action = "created" if result.created else "updated"
+            print(
+                f"Success: installed '{result.skill_name}' skill and {action} "
+                f"Semantic Context agent protocol in: {result.agents_path}"
+            )
+            return
 
     # All other commands require a resolved target directory
     target_dir = resolve_target_dir(args.dir)

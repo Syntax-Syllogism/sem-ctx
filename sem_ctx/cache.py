@@ -52,14 +52,19 @@ def load_cache(target_dir: Path) -> dict:
     cache_file = get_cache_file_path(target_dir)
     default_schema = empty_cache(target_dir)
 
-    if not cache_file.exists():
+    try:
+        if not cache_file.exists():
+            return default_schema
+    except OSError:
+        # If stat fails (e.g. permission denied), return the default empty schema.
         return default_schema
 
     try:
         with open(cache_file, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
-        # If read/parse fails (e.g. corruption), return the default empty schema
+        # If read/parse fails (e.g. permission denied or corruption),
+        # return the default empty schema.
         return default_schema
 
     if not isinstance(data, dict) or "files" not in data or "target_dir" not in data:
@@ -79,8 +84,8 @@ def save_cache(target_dir: Path, cache_data: dict) -> None:
     data_to_write["model"] = MODEL_NAME
     data_to_write["target_dir"] = str(target_dir.resolve())
 
-    payload = json.dumps(data_to_write, indent=2, ensure_ascii=False).encode("utf-8")
-    atomic_write_bytes(get_cache_file_path(target_dir), payload)
+    payload = json.dumps(data_to_write, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    atomic_write_bytes(get_cache_file_path(target_dir), payload, default_mode=0o600, preserve_mode=False)
 
 
 def clear_cache(target_dir: Path) -> bool:

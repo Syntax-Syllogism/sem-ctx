@@ -54,13 +54,19 @@ def set_default_target_dir(path: str) -> Path:
     payload = json.dumps(config_data, indent=2, ensure_ascii=False).encode("utf-8")
     # Write through a symlinked config to its target. os.replace on the link
     # itself would swap the link for a regular file and leave the target stale.
-    atomic_write_bytes(config_path.resolve(), payload)
+    atomic_write_bytes(config_path.resolve(), payload, default_mode=0o600)
 
     return resolved_path
 
 
 def _validated_dir(value: str, source: str) -> Path:
-    resolved = Path(value).resolve()
+    if not isinstance(value, str):
+        raise ValueError(f"{source} must be a string path, got {type(value).__name__}.")
+    try:
+        expanded = Path(value).expanduser()
+    except RuntimeError as e:
+        raise ValueError(f"{source} path '{value}' could not be expanded: {e}") from e
+    resolved = expanded.resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"{source} path '{value}' does not exist.")
     if not resolved.is_dir():
@@ -96,7 +102,7 @@ def resolve_target_dir(cli_dir: str = None) -> Path:
         except Exception as e:
             print(f"Warning: Ignoring malformed local config '{local_json}': {e}", file=sys.stderr)
         else:
-            if val:
+            if val is not None and val != "":
                 return _validated_dir(val, "Local config '.sem-ctx.json' specified")
 
     # 4. Local Workspace .env Config. The explicit path stops python-dotenv from
@@ -117,7 +123,7 @@ def resolve_target_dir(cli_dir: str = None) -> Path:
         except Exception as e:
             print(f"Warning: Ignoring malformed global config '{global_config}': {e}", file=sys.stderr)
         else:
-            if val:
+            if val is not None and val != "":
                 return _validated_dir(val, "Global config 'default_dir'")
 
     raise ContextDirectoryNotResolvedError(

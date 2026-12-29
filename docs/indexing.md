@@ -11,6 +11,9 @@ orchestration), `sem_ctx/cache.py` (persistence), and `sem_ctx/embeddings.py`
   (`TextEmbedding`) on first use. The first run downloads the model (about 130 MB).
 - Every embedding in the cache and every query vector come from this one model.
   Changing `MODEL_NAME` invalidates all caches (see below).
+- `pyproject.toml` bounds `fastembed>=0.9.1,<0.11`. Token counting reads
+  `.model.tokenizer` (`embeddings.get_tokenizer`), which is not public fastembed
+  API. The real-tokenizer test (see Tests) is the check for a fastembed upgrade.
 
 ## Scanning
 
@@ -56,8 +59,9 @@ with `CHUNK_MAX_TOKENS = 510` and `CHUNK_MAX_CHARS = 4080`:
   so the `File:` header counts against the budget.
 - Known limitation: if the `File:` header alone exceeds the budget (a relative
   path of hundreds of tokens), no span fits. The search then returns the
-  smallest span, one character, so the file gets one chunk per character and
-  each chunk is over budget. Paths this long are not expected in practice.
+  smallest span, one character, so the file gets one chunk per character. Each
+  chunk is over budget, so the model truncates it. This is not handled. Paths
+  this long are not expected in practice.
 - A cut prefers the last newline or space in the second half of the span. If there
   is none, the span ends at the token limit.
 - Whitespace-only spans are dropped. A file with no non-blank text still gets one
@@ -66,8 +70,6 @@ with `CHUNK_MAX_TOKENS = 510` and `CHUNK_MAX_CHARS = 4080`:
   1000-character chunk is about 220 tokens of English prose, about 1000 tokens of
   code or CJK, and about 1900 tokens of Hangul. The old character cap therefore
   overflowed the model's window for dense text.
-- A file path so long that the header alone exceeds the budget cannot be split
-  further, so the model truncates it. This is not handled.
 
 Each text sent to the model is `File: <relative path>\n\n<chunk>`, so path terms
 count for every chunk. Snippets are taken from the raw file content at the chunk's
@@ -75,9 +77,10 @@ offsets, without that header.
 
 ## Cache
 
-- Location: `~/.cache/sem-ctx/<sha256 of the resolved target path>.json`. On
-  Windows: `%LOCALAPPDATA%\sem-ctx\Cache\<hash>.json`.
-- Layout:
+- Location: `%LOCALAPPDATA%\sem-ctx\Cache\<sha256 of the resolved target path>.json`
+  when `LOCALAPPDATA` is set (always on Windows). Otherwise it is
+  `~/.cache/sem-ctx/<same hash>.json`.
+- Layout (written as compact JSON; indented here for readability):
 
   ```json
   {
@@ -100,9 +103,16 @@ offsets, without that header.
   Schema `2` caches were built with character-bounded chunks, so they are rebuilt.
 - On load, a cache with a different `schema_version` or `model` is ignored and
   an empty cache is used, so the next save that changes the index replaces it. A missing, unreadable,
-  or corrupt cache file is also treated as empty.
-- The cache is written only when the update changed something. Writes go through
-  `atomic_write_bytes`.
+  or corrupt cache file (including an `OSError` when checking whether it exists)
+  is also treated as empty.
+- Search and template lookup save the cache only when the refresh changed
+  something. If saving raises `OSError`, they print a warning to stderr and still
+  return the in-memory results. `reindex` saves after every successful rebuild
+  and fails on `OSError`. Writes go through
+  `atomic_write_bytes` with `default_mode=0o600, preserve_mode=False`, so every
+  save sets mode `0600` (tightening existing caches too), and a missing `sem-ctx`
+  cache directory is created with mode `0700` (a missing `~/.cache` above it uses
+  the umask default).
 
 ## Reindex
 
@@ -144,5 +154,8 @@ reindex path does not call it.
 - Cache invalidation: `test_cache_from_other_model_or_schema_is_discarded`.
 - Failure handling: `test_reindex_failure_keeps_previous_cache`,
   `test_broken_symlink_is_skipped_during_indexing`,
-  `test_unreadable_file_drops_stale_cache_entry`.
+  `test_unreadable_file_drops_stale_cache_entry`,
+  `test_search_and_template_warn_when_cache_save_fails` (failed save: `search` and
+  `template` succeed with a warning, `reindex` exits 1), and
+  `test_load_cache_returns_empty_when_exists_raises_permission_error`.
 - Stub embeddings (`keyword_embeddings`) replace the real model in all of these.

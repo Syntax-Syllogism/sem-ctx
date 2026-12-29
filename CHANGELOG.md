@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Changed
+- Embedding cache files are now written as compact JSON, making them smaller on disk
+
+### Fixed
+- Search and template lookup keep working when the index cache cannot be written or read
+
 ## [0.1.5] - 2026-12-15
 
 ### Changed
